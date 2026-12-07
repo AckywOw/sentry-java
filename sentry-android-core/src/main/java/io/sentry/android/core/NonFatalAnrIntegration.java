@@ -22,9 +22,12 @@ import io.sentry.android.core.hang.HangRecord;
 import io.sentry.android.core.hang.HangRecordingListener;
 import io.sentry.android.core.hang.HangRecordingRequest;
 import io.sentry.android.core.internal.util.AndroidThreadChecker;
+import io.sentry.exception.ExceptionMechanismException;
+import io.sentry.hints.NonErrored;
 import io.sentry.protocol.Mechanism;
 import io.sentry.protocol.SentryException;
 import io.sentry.protocol.SentryThread;
+import io.sentry.util.HintUtils;
 import io.sentry.util.Objects;
 import io.sentry.util.SentryRandom;
 import java.io.Closeable;
@@ -94,14 +97,12 @@ public final class NonFatalAnrIntegration implements Integration, Closeable {
 
     private final @NotNull IScopes scopes;
     private final @NotNull SentryAndroidOptions options;
-    private final @NotNull AnrCulpritEventHelper culpritEventHelper;
+    private final @NotNull SentryExceptionFactory exceptionFactory;
 
     Reporter(final @NotNull IScopes scopes, final @NotNull SentryAndroidOptions options) {
       this.scopes = scopes;
       this.options = options;
-      this.culpritEventHelper =
-          new AnrCulpritEventHelper(
-              new SentryExceptionFactory(new SentryStackTraceFactory(options)));
+      this.exceptionFactory = new SentryExceptionFactory(new SentryStackTraceFactory(options));
     }
 
     @Override
@@ -119,7 +120,9 @@ public final class NonFatalAnrIntegration implements Integration, Closeable {
         return;
       }
       final long endTimestampMs = record.getStartTimestampMs() + record.getDurationMs();
-      scopes.captureEvent(buildEvent(record, endTimestampMs));
+      scopes.captureEvent(
+          buildEvent(record, endTimestampMs),
+          HintUtils.createWithTypeCheckHint(new NonFatalAnrHint()));
 
       final @NotNull Breadcrumb breadcrumb = new Breadcrumb();
       breadcrumb.setCategory("anr");
@@ -140,16 +143,14 @@ public final class NonFatalAnrIntegration implements Integration, Closeable {
       mechanism.setType("NonFatalANR");
       mechanism.setHandled(true);
 
-      @Nullable
-      List<SentryException> exceptions =
-          culprit == null ? null : culpritEventHelper.toSentryExceptions(culprit, mechanism);
-      if (exceptions == null) {
-        final @NotNull SentryException exception = new SentryException();
-        exception.setType(ApplicationNotResponding.class.getName());
-        exception.setValue("Non-fatal ANR");
-        exception.setMechanism(mechanism);
-        exceptions = Arrays.asList(exception);
-      }
+      final @NotNull StackTraceElement[] stack =
+          culprit == null ? new StackTraceElement[0] : culprit.getStack();
+      final @NotNull String message =
+          stack.length == 0 ? "Non-fatal ANR" : "Non-fatal ANR in " + stack[0].getClassName();
+      final @NotNull List<SentryException> exceptions =
+          exceptionFactory.getSentryExceptions(
+              new ExceptionMechanismException(
+                  mechanism, new NonFatalAnr(message, stack), null, false));
       final long mainThreadId =
           AndroidThreadChecker.getThreadId(Looper.getMainLooper().getThread());
       for (final @NotNull SentryException exception : exceptions) {
@@ -157,7 +158,7 @@ public final class NonFatalAnrIntegration implements Integration, Closeable {
       }
 
       final @NotNull SentryEvent event = new SentryEvent(DateUtils.getDateTime(endTimestampMs));
-      event.setLevel(SentryLevel.ERROR);
+      event.setLevel(SentryLevel.WARNING);
       event.setExceptions(exceptions);
       event.setThreads(Arrays.asList(mainThread(mainThreadId, culprit, exceptions)));
 
@@ -196,4 +197,7 @@ public final class NonFatalAnrIntegration implements Integration, Closeable {
       return thread;
     }
   }
+
+  /** A non-fatal ANR is a recovered hang, not an error. */
+  private static final class NonFatalAnrHint implements NonErrored {}
 }
